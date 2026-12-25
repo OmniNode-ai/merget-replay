@@ -1,0 +1,147 @@
+# SPDX-FileCopyrightText: 2026 OmniNode.ai Inc.
+# SPDX-License-Identifier: MIT
+# ONEX Node Contract - Delegated Code Edit Orchestrator (OMN-20290)
+#
+# The node path for agentic code drafting. Each model turn is one onex delegate
+# run, so every model call is routed by the routing contract, gated against the
+# declared response contract, receipted and projected like any other
+# delegation. The loop is CLAIM -> [TURN -> APPLY -> (FINISH -> CHECKS)]* ->
+# DIFF -> SCORE -> RECEIPT. Writes are confined to the worktree and the declared
+# writable globs, checks run only by declared name, and there is no shell tool.
+#
+# The children are reached through injected ports. `onex code-edit run`
+# (omnimarket.delegated_code_edit.loop_ports) binds them on the host that holds
+# the worktree; a runtime that delivers the command topic below builds them from
+# the node's overlay (onex_path, state_root, delegate_lane), and refuses the run
+# with a typed failure when that overlay is absent. The delegate turns
+# themselves go over the bus.
+name: "node_delegated_code_edit_orchestrator"
+lifecycle: experimental
+node_type: "ORCHESTRATOR_GENERIC"
+runtime_profiles: [effects]
+contract_version:
+  major: 0
+  minor: 2
+  patch: 0
+node_version: "0.2.0"
+description: >
+  Sequences one delegated code edit loop over one git worktree: at most
+  max_turns onex delegate turns, each returning typed actions (view, ls, grep,
+  write, edit, replace_in_files, run_check, finish) that are applied confined to
+  the worktree and the declared writable globs; only declared checks run, and
+  finish runs all of them. replace_in_files replaces every occurrence of
+  old_string with new_string across file_paths or a glob over the worktree
+  manifest, at most MAX_BULK_FILES (200) files per action, with the same
+  writable globs and no shell. Each file is all-or-nothing and its result is
+  reported: a named file without old_string is a failure left untouched, a glob
+  covers only writable files and skips those without old_string. The tool_use
+  rubric records one call per action, failed when any file failed.
+  Two identical failing check rounds over the same diff stop with
+  no_progress, two failed delegate runs in a row stop with delegate_failed, and
+  the turn cap ends budget_exhausted unless the checks pass. Writes
+  <state root>/runs/<correlation id>/loop_receipt.json with every delegate run
+  id, every action with its full arguments and observation, the sha256 of each
+  file the action wrote, the diff, the check results and the
+  tool_use rubric verdict, refusing a second loop for the same correlation id,
+  and returns a compact result that carries no file content. The receipt resume
+  block permits --resume after delegate_failed, archiving the prior receipt as
+  loop_receipt.<n>.json; the turn cap spans all resumed segments.
+input_model:
+  name: "ModelDelegatedCodeEditRequest"
+  module: "omnimarket.nodes.node_delegated_code_edit_orchestrator.models.model_delegated_code_edit"
+  description: "Task, absolute worktree root, writable globs, context paths, declared checks, turn cap, caller lane and ticket."
+output_model:
+  name: "ModelCodeEditResult"
+  module: "omnimarket.nodes.node_delegated_code_edit_orchestrator.models.model_delegated_code_edit"
+  description: "The compact result: status, turns, delegate run ids, changed paths, diff hash, check results, refusals, rubric outcome, tokens, wall time."
+handler:
+  module: "omnimarket.nodes.node_delegated_code_edit_orchestrator.handlers.handler_delegated_code_edit_orchestrator"
+  class: "HandlerDelegatedCodeEditOrchestrator"
+  input_model: "omnimarket.nodes.node_delegated_code_edit_orchestrator.models.model_delegated_code_edit.ModelDelegatedCodeEditRequest"
+handler_routing:
+  routing_strategy: "operation_match"
+  default_handler: "omnimarket.nodes.node_delegated_code_edit_orchestrator.handlers.handler_delegated_code_edit_orchestrator:HandlerDelegatedCodeEditOrchestrator"
+  handlers:
+    - operation: "run_delegated_code_edit"
+      handler:
+        name: "HandlerDelegatedCodeEditOrchestrator"
+        module: "omnimarket.nodes.node_delegated_code_edit_orchestrator.handlers.handler_delegated_code_edit_orchestrator"
+descriptor:
+  node_archetype: orchestrator
+  purity: effectful
+  idempotent: false
+  timeout_ms: 7200000
+  runtime_profiles:
+    - effects
+outputs:
+  status:
+    type: str
+    enum: [accepted, checks_failed, no_progress, no_change, budget_exhausted, delegate_failed, infra_error]
+  turns:
+    type: int
+  delegate_run_ids:
+    type: array
+  changed_paths:
+    type: array
+  checks:
+    type: array
+  rubric_outcome:
+    type: str
+event_bus:
+  subscribe_topics:
+    - onex.cmd.omnimarket.delegated-code-edit-requested.v1
+  publish_topics:
+    - onex.evt.omnimarket.delegated-code-edit-completed.v1
+    - onex.evt.omnimarket.delegated-code-edit-failed.v1
+input_subscriptions:
+  - topic: "onex.cmd.omnimarket.delegated-code-edit-requested.v1"
+    operation: "run_delegated_code_edit"
+externally_produced_topics:
+  - topic: onex.cmd.omnimarket.delegated-code-edit-requested.v1
+    producer: "the onex node dispatcher (`onex run-node`), which publishes this operation's command directly -- not a node contract"
+externally_consumed_topics:
+  - onex.evt.omnimarket.delegated-code-edit-completed.v1
+  - onex.evt.omnimarket.delegated-code-edit-failed.v1
+broker_acl_grants:
+  - principal: "${ONEX_ACL_CODE_EDIT_PRINCIPAL}"
+    grants:
+      - {resource_type: TOPIC, pattern: LITERAL, name: onex.cmd.omnimarket.delegated-code-edit-requested.v1, operation: READ}
+      - {resource_type: TOPIC, pattern: LITERAL, name: onex.cmd.omnimarket.delegated-code-edit-requested.v1, operation: DESCRIBE}
+      - {resource_type: TOPIC, pattern: LITERAL, name: onex.evt.omnimarket.delegated-code-edit-completed.v1, operation: WRITE}
+      - {resource_type: TOPIC, pattern: LITERAL, name: onex.evt.omnimarket.delegated-code-edit-completed.v1, operation: DESCRIBE}
+      - {resource_type: TOPIC, pattern: LITERAL, name: onex.evt.omnimarket.delegated-code-edit-failed.v1, operation: WRITE}
+      - {resource_type: TOPIC, pattern: LITERAL, name: onex.evt.omnimarket.delegated-code-edit-failed.v1, operation: DESCRIBE}
+terminal_event: "onex.evt.omnimarket.delegated-code-edit-completed.v1"
+runtime_dispatch:
+  command_topic: "onex.cmd.omnimarket.delegated-code-edit-requested.v1"
+  terminal_events:
+    success: "onex.evt.omnimarket.delegated-code-edit-completed.v1"
+    failure: "onex.evt.omnimarket.delegated-code-edit-failed.v1"
+metadata:
+  transport_type: inmemory
+  description: "Delegated code edit loop orchestrator (first slice: in-process on the worktree host, delegate turns over the bus)"
+  author: "OmniNode Team"
+  created: "2026-10-01"
+  tags:
+    - "bulk-edit"
+    - "orchestrator"
+    - "delegated-code-edit"
+    - "OMN-20290"
+  related_tickets:
+    - "OMN-20392"
+    - "OMN-20290"
+    - "OMN-20287"
+# OMN-28244 calls this node's work in one process; the command caller is owed (OMN-28118).
+caller_owed:
+  ticket: OMN-28258
+  criterion: AC4
+
+# Bounds of one code job (OMN-28228): characters of the module shown to one part.
+code_job_bounds:
+  max_part_base_chars: 60000
+
+# OMN-19260: a failed record is dead-lettered at once, never delivered again. Drop this when
+# a second run is safe. It does not cover a process that dies.
+failed_delivery:
+  redeliver: false
+  reason: "A second run starts the model turns again and pays again where the local state root was not kept. Where it was kept, the claim under the run's id refuses the run."

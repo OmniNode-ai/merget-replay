@@ -1,0 +1,161 @@
+# SPDX-FileCopyrightText: 2026 OmniNode.ai Inc.
+# SPDX-License-Identifier: MIT
+"""The one eligibility rule of the sprint closer. Every caller (the one-time triage and the workflow) calls this.
+
+A ticket may close on one basis only: dod_verify ran the ticket's contract, no check of the run failed or was left
+unrun, and every criterion the ticket labels is bound by a passing behaviour check that answers its falsifier
+(``sprint_closer_falsifier``). A merged pull request naming the ticket finds the ticket and proves no criterion: it
+is listed as evidence and the ticket is left with the refusal ``MERGED_NOT_PROVEN_RUNNING``, as the shared Done gate
+refuses a merge with no runtime proof (OMN-22334). A SEEN RUNNING reading or a ticked box meets nothing either.
+
+``missing`` names each reason a ticket is left.
+"""
+
+from __future__ import annotations
+
+from temporalio import workflow
+
+# The package __init__ imports this module inside the Temporal workflow sandbox; the proof rules module runs git.
+with workflow.unsafe.imports_passed_through():
+    from omnimarket.handlers.runtime_proof_close_rules import MERGED_NOT_PROVEN_RUNNING
+
+from omnimarket.nodes.node_sprint_closer_effect.handlers.sprint_closer_falsifier import (
+    answering_checks,
+    describe_targets,
+)
+from omnimarket.nodes.node_sprint_closer_effect.models.model_sprint_closer import (
+    EnumCheckStatus,
+    EnumCloserRefusal,
+    EnumCloserVerdict,
+    EnumFalsifierKind,
+    ModelEligibility,
+    ModelTicketEvidence,
+)
+
+
+def decide_eligibility(ev: ModelTicketEvidence) -> ModelEligibility:
+    missing: list[str] = []
+    evidence: list[str] = []
+    if not ev.criteria:
+        missing.append(
+            "the ticket labels no acceptance criterion (AC<n>), so nothing can be checked"
+        )
+
+    if ev.checks:
+        bound: dict[str, list[str]] = {}
+        for check in ev.checks:
+            for label in check.binds:
+                bound.setdefault(label, []).append(check.evidence_id)
+            if check.status is EnumCheckStatus.PASS:
+                where = f" from {ev.contract_ref}" if ev.contract_ref else ""
+                binds = f" (binds {', '.join(check.binds)})" if check.binds else ""
+                evidence.append(
+                    f"dod_verify check {check.evidence_id} passed{binds}{where}"
+                )
+            elif check.status is EnumCheckStatus.FAIL:
+                missing.append(
+                    f"dod_verify check {check.evidence_id} failed: {check.detail}".rstrip(
+                        ": "
+                    )
+                )
+            else:
+                missing.append(
+                    f"dod_verify check {check.evidence_id} did not run: {check.detail}".rstrip(
+                        ": "
+                    )
+                )
+        for label in ev.criteria:
+            if label not in bound:
+                missing.append(
+                    f"{label} is bound by no dod_verify check in the contract"
+                )
+        answered, unanswered = _falsifiers(ev, bound)
+        evidence.extend(answered)
+        missing.extend(unanswered)
+    else:
+        why = f" ({ev.contract_error})" if ev.contract_error else ""
+        if ev.seen_running_error:
+            missing.append(
+                f"no dod_verify check ran{why} and the integration ledger could not be read ({ev.seen_running_error})"
+            )
+        elif not ev.seen_running:
+            missing.append(
+                f"no dod_verify check ran{why} and the integration ledger holds no SEEN RUNNING reading of the change"
+            )
+        else:
+            evidence.extend(
+                f"integration reading SEEN RUNNING: {r}" for r in ev.seen_running
+            )
+            unticked = [c for c in ev.criteria if c not in ev.criteria_ticked]
+            if unticked:
+                missing.append(
+                    f"no dod_verify check ran{why}; the change reads SEEN RUNNING but "
+                    f"{', '.join(unticked)} not ticked as met on the ticket"
+                )
+
+    refusal: EnumCloserRefusal | None = None
+    if not ev.checks:
+        if ev.merged_prs:
+            refusal = EnumCloserRefusal.MERGED_NOT_PROVEN_RUNNING
+            evidence.extend(f"merged PR {pr} names the ticket" for pr in ev.merged_prs)
+            missing.append(
+                f"{MERGED_NOT_PROVEN_RUNNING}: {', '.join(ev.merged_prs)} names the ticket; a merged pull request "
+                "finds the ticket and proves no criterion"
+            )
+        missing.append(
+            "no dod_verify check ran, so no criterion's falsifier is answered; a SEEN RUNNING reading, a ticked "
+            "box or a merged pull request is not that evidence"
+        )
+
+    if missing:
+        return ModelEligibility(
+            ticket_id=ev.ticket_id,
+            verdict=EnumCloserVerdict.LEAVE,
+            evidence=tuple(evidence),
+            missing=tuple(missing),
+            refusal=refusal,
+        )
+    return ModelEligibility(
+        ticket_id=ev.ticket_id,
+        verdict=EnumCloserVerdict.CLOSE,
+        basis="checks",
+        evidence=tuple(evidence),
+    )
+
+
+def _falsifiers(
+    ev: ModelTicketEvidence, bound: dict[str, list[str]]
+) -> tuple[list[str], list[str]]:
+    """For each bound criterion: the checks that answer its falsifier, or why it stays open."""
+    typed = {f.label: f for f in ev.falsifiers}
+    answered: list[str] = []
+    unanswered: list[str] = []
+    for label in ev.criteria:
+        if label not in bound:
+            continue
+        falsifier = typed.get(label)
+        if falsifier is None or falsifier.kind is not EnumFalsifierKind.TEST_RUN:
+            reason = (
+                falsifier.reason if falsifier else "its falsifier was not read"
+            ) or "its falsifier is not a test run"
+            unanswered.append(
+                f"{label} is open: the closer cannot tell that any bound check answers its falsifier: {reason}"
+            )
+            continue
+        ids = answering_checks(falsifier, ev.checks)
+        if ids is None:
+            where = f" in {falsifier.repository}" if falsifier.repository else ""
+            unanswered.append(
+                f"{label} is open: no passing behaviour check bound to it ran "
+                f"{describe_targets(falsifier.targets)}{where}, which its falsifier names"
+            )
+            continue
+        answered.append(f"{label} falsifier answered by {', '.join(ids)}")
+    return answered, unanswered
+
+
+class HandlerSprintCloserEligibility:
+    """Node handler over :func:`decide_eligibility`."""
+
+    def handle(self, request: ModelTicketEvidence) -> ModelEligibility:
+        return decide_eligibility(request)

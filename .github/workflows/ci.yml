@@ -1,0 +1,29 @@
+name: ci
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: ["merget/queue/**"]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Put these files over omnimarket at the base commit
+        run: |
+          git init -q "$RUNNER_TEMP/om"
+          git -C "$RUNNER_TEMP/om" fetch -q --depth 1 https://github.com/OmniNode-ai/omnimarket 67fa273747b096305ca47b3d66ab3f870934dfcf
+          git -C "$RUNNER_TEMP/om" checkout -q FETCH_HEAD
+          while read -r f; do
+            rm -f "$RUNNER_TEMP/om/$f"
+            if [ -f "$f" ]; then mkdir -p "$RUNNER_TEMP/om/$(dirname "$f")"; cp "$f" "$RUNNER_TEMP/om/$f"; fi
+          done < omnimarket-files.txt
+      - name: Test the files together
+        run: |
+          grep -E '^tests/.*test_[^/]*\.py$' omnimarket-files.txt | while read -r f; do [ -f "$f" ] && echo "$f"; done > "$RUNNER_TEMP/tests.txt"
+          uv sync --frozen -q --project "$RUNNER_TEMP/om"
+          cd "$RUNNER_TEMP/om" && uv run --frozen pytest $(cat "$RUNNER_TEMP/tests.txt") -q --no-cov -n 4 -p no:randomly
